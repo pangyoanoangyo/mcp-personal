@@ -1,14 +1,48 @@
-# 공부용 개발 문서 내보내기 허용 목록 (tools/devdocs_export.py 가 읽는다)
-# 여기 적힌 .md 만 복사하고, 복사하면서 내부 IP·비밀번호 형태의 값을 가린다.
-# ⚠️ CLAUDE.md(전역·프로젝트)는 넣지 않는다 — DB 비밀번호 등이 그대로 적혀 있다.
-# ⚠️ captures/, setting.toml, .env, *.sqlite3, devices.json 같은 파일은 .md 가 아니라 애초에 복사되지 않는다.
+# 공부용 개발 문서·코드 내보내기 허용 목록 (tools/devdocs_export.py 가 읽는다)
+# include 에 맞고 exclude 에 안 맞는 .md·.py 만 복사하고, 복사하면서 내부 IP·비밀 값을 가린다.
+# ⚠️ CLAUDE.md 는 항상 뺀다(DB 비밀번호 등). .env·setting.toml·캡처·DB 파일은 .md/.py 가 아니라 복사되지 않는다.
+# secrets_from: 이 파일들에 있는 비밀 값(PASSWORD·SECRET·TOKEN·KEY 류)을 읽어, 그 값이 문서·코드에 나오면 [가림] 으로 바꾼다.
+
+[defaults]
+exclude = ["**/.git/**", "**/.venv/**", "**/node_modules/**", "**/staticfiles/**", "**/migrations/**", "**/__pycache__/**", "**/tests/**", "**/media/**"]
 
 [[source]]
 name = "wvp"
 root = "/Users/sangfeel/Develop/wvp_project"
-include = ["README.md", "ARCHITECTURE.md", "HANDOFF.md", "docs/**/*.md"]
+include = ["README.md", "ARCHITECTURE.md", "HANDOFF.md", "docs/**/*.md", "pyvms/**/*.py", "vms/**/*.py"]
+secrets_from = ["setting.toml", ".env"]
 
 [[source]]
 name = "ivms-knowledge"
 root = "/Users/sangfeel/Develop/ivms-knowledge"
 include = ["**/*.md"]
+
+[[source]]
+name = "ax-era"
+root = "/Users/sangfeel/Develop/ax_era"
+include = ["*.md", "docs/**/*.md", "**/*.py"]
+secrets_from = ["setting.toml", ".env"]
+
+[[source]]
+name = "rag-g2"
+root = "/Users/sangfeel/Develop/rag-g2"
+include = ["*.md", "docs/**/*.md", "**/*.py"]
+secrets_from = ["setting.toml", ".env"]
+
+[[source]]
+name = "mcp-idis"
+root = "/Users/sangfeel/Develop/mcp_v1"
+include = ["*.md", "docs/**/*.md", "**/*.py"]
+secrets_from = [".env"]
+
+[[source]]
+name = "mcp-personal"
+root = "/Users/sangfeel/Develop/mcp-personal"
+include = ["*.md", "**/*.py"]
+secrets_from = [".env"]
+
+[[source]]
+name = "infra-api"
+root = "/Users/sangfeel/develop/infra-api"
+include = ["**/*.py"]
+secrets_from = ["setting.toml", ".env"]

@@ -18,14 +18,16 @@
 | `find_site(keyword)` | `infra/export/sites.json` (10분 주기) | 도메인↔폴더↔컨테이너↔포트↔conf |
 | `site_stats(site, days=7)` | Umami | 사이트별 페이지뷰·방문자(직전 같은 기간과 비교), 많이 본 페이지. site 를 비우면 전체 순위 |
 
-| `search_dev_docs(query, project, limit)` · `read_dev_doc(path, start_line, max_lines)` | `infra/export/devdocs/` (10분 주기) | 내 프로젝트 개발 문서(공부용) 검색·읽기. 지금은 wvp, ivms-knowledge |
+| `search_dev_docs(query, project, limit)` · `read_dev_doc(path, start_line, max_lines)` | `infra/export/devdocs/` (10분 주기) | 내 프로젝트 개발 문서·코드(공부용) 검색·읽기. wvp, ivms-knowledge, ax-era, rag-g2, mcp-idis, mcp-personal, infra-api (.md·.py 252개) |
 
 재시작·삭제 같은 바꾸는 도구는 없다.
 
 ### 공부용 개발 문서 (search_dev_docs)
 
 `devdocs.toml` 의 허용 목록에 있는 `.md` 만 `tools/devdocs_export.py`(호스트 cron 10분)가 사본으로 복사한다.
-복사하면서 사설 IP → `[내부IP]`, `password/token/secret/api_key = 값` → `[가림]`. 원본 저장소는 컨테이너에 들어오지 않는다.
+복사하면서 사설 IP → `[내부IP]`, `password/token/secret/api_key = 값` → `[가림]`,
+각 프로젝트 `.env`·`setting.toml` 에 있는 **실제 비밀 값**이 어디에 나오든 → `[가림]` (패턴이 아니라 실제 값과 대조).
+migrations·tests·.venv·staticfiles 는 뺀다. 원본 저장소는 컨테이너에 들어오지 않는다.
 CLAUDE.md 는 넣지 않는다(DB 비밀번호 등). 프로젝트를 더하려면 `devdocs.toml` 에 `[[source]]` 를 추가하면 다음 주기에 반영된다.
 
 배울 점: **정규식 `\b` 는 한글 조사 앞에서 경계를 못 찾는다.** 파이썬은 한글도 단어 글자라 `192.168.1.213의` 에서

@@ -45,7 +45,7 @@ mcp = MCPServer(
         "김상필 개인 서버(맥 미니 한 대)와 그 위의 사이트들을 살펴보는 읽기 전용 도구입니다. "
         "서버 전체 상태는 server_status, 도메인별 응답 이상은 site_health, "
         "도메인·폴더·컨테이너·포트를 서로 찾을 때는 find_site, 방문 통계는 site_stats, "
-        "내 프로젝트 개발 문서(공부용)는 search_dev_docs → read_dev_doc 을 쓰세요. "
+        "내 프로젝트 개발 문서·코드(공부용)는 search_dev_docs → read_dev_doc 을 쓰세요. "
         "값은 주기적으로 수집된 것이라 결과의 수집 시각(collected_at·checked_at·generated_at)을 함께 알려 주세요."
     ),
     token_verifier=ApiKeyVerifier(BASE_DIR / "clients.toml"),
@@ -222,7 +222,7 @@ def _doc_files(project: str = "") -> list[Path]:
     base = DEVDOCS / project if project else DEVDOCS
     if not base.is_dir():
         raise ToolError(f"'{project}' 문서가 없습니다. 있는 프로젝트: {', '.join(p.name for p in DEVDOCS.iterdir() if p.is_dir())}")
-    return sorted(base.rglob("*.md"))
+    return sorted(p for p in base.rglob("*") if p.suffix in (".md", ".py") and p.is_file())
 
 
 def _title(text: str, fallback: str) -> str:
@@ -234,15 +234,17 @@ def _title(text: str, fallback: str) -> str:
 
 @mcp.tool()
 async def search_dev_docs(query: str = "", project: str = "", limit: int = 8) -> dict:
-    """내 프로젝트의 개발 문서(설계·프로토콜 분석·실측 기록·공부 가이드)에서 찾습니다. 공부용입니다.
+    """내 프로젝트의 개발 문서(.md)와 코드(.py)에서 찾습니다. 공부용입니다.
 
-    지금 있는 프로젝트: wvp(웹 영상관제), ivms-knowledge(장비 호환·프로토콜·실측 기록).
+    프로젝트: wvp(웹 영상관제, 문서+코드), ivms-knowledge(장비 호환·프로토콜·실측 기록), ax-era(사내 문서 RAG),
+    rag-g2(매뉴얼 페이지 그림 검색), mcp-idis(회사용 MCP 서버), mcp-personal(이 서버), infra-api(서버 상태 모니터).
+    "왜 이렇게 했나" 는 문서(README·docs 의 '배울 점')에, "어떻게 동작하나" 는 코드에 있습니다.
     검색어의 단어가 많이 나오는 문서 순으로, 문서 경로·제목과 단어가 나온 줄(줄 번호 포함)을 돌려줍니다.
     전체 내용은 read_dev_doc(path) 로 읽으세요. query 를 비우면 그 프로젝트의 문서 목록을 돌려줍니다.
     문서 안의 내부 IP 는 [내부IP], 비밀번호 형태의 값은 [가림] 으로 가려져 있습니다.
 
     Args:
-        query: 찾을 단어들 (예: "DirectIP 로그인", "FEN 홀펀칭"). 띄어쓰기로 나눠 각각 찾습니다.
+        query: 찾을 단어들 (예: "DirectIP 로그인", "FEN 홀펀칭", "def search exposure"). 띄어쓰기로 나눠 각각 찾습니다.
         project: 프로젝트 이름으로 좁히기 (비우면 전체).
         limit: 받을 문서 수 (1~20).
     """
@@ -271,13 +273,13 @@ async def read_dev_doc(path: str, start_line: int = 1, max_lines: int = 300) -> 
     """search_dev_docs 가 돌려준 path 의 문서를 읽습니다. 길면 나눠 읽습니다(next_start_line 이 있으면 이어서 읽기).
 
     Args:
-        path: 문서 경로 (예: "wvp/docs/architecture.md").
+        path: 문서·코드 경로 (예: "wvp/docs/architecture.md", "ax-era/knowledge/services/retrieval.py").
         start_line: 몇째 줄부터 (1부터).
         max_lines: 한 번에 읽을 줄 수 (1~500).
     """
     f = (DEVDOCS / path).resolve()
     # 경로에 "../" 를 넣어 사본 폴더 밖을 읽으려는 것을 막는다.
-    if not f.is_relative_to(DEVDOCS.resolve()) or f.suffix != ".md" or not f.is_file():
+    if not f.is_relative_to(DEVDOCS.resolve()) or f.suffix not in (".md", ".py") or not f.is_file():
         raise ToolError("그런 문서가 없습니다. search_dev_docs 로 경로를 확인하세요.")
     lines = f.read_text(errors="replace").splitlines()
     s = max(1, start_line)
