@@ -1,0 +1,14 @@
+# 공부용 개발 문서 내보내기 허용 목록 (tools/devdocs_export.py 가 읽는다)
+# 여기 적힌 .md 만 복사하고, 복사하면서 내부 IP·비밀번호 형태의 값을 가린다.
+# ⚠️ CLAUDE.md(전역·프로젝트)는 넣지 않는다 — DB 비밀번호 등이 그대로 적혀 있다.
+# ⚠️ captures/, setting.toml, .env, *.sqlite3, devices.json 같은 파일은 .md 가 아니라 애초에 복사되지 않는다.
+
+[[source]]
+name = "wvp"
+root = "/Users/sangfeel/Develop/wvp_project"
+include = ["README.md", "ARCHITECTURE.md", "HANDOFF.md", "docs/**/*.md"]
+
+[[source]]
+name = "ivms-knowledge"
+root = "/Users/sangfeel/Develop/ivms-knowledge"
+include = ["**/*.md"]

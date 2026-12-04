@@ -44,7 +44,8 @@ mcp = MCPServer(
     instructions=(
         "김상필 개인 서버(맥 미니 한 대)와 그 위의 사이트들을 살펴보는 읽기 전용 도구입니다. "
         "서버 전체 상태는 server_status, 도메인별 응답 이상은 site_health, "
-        "도메인·폴더·컨테이너·포트를 서로 찾을 때는 find_site, 방문 통계는 site_stats 를 쓰세요. "
+        "도메인·폴더·컨테이너·포트를 서로 찾을 때는 find_site, 방문 통계는 site_stats, "
+        "내 프로젝트 개발 문서(공부용)는 search_dev_docs → read_dev_doc 을 쓰세요. "
         "값은 주기적으로 수집된 것이라 결과의 수집 시각(collected_at·checked_at·generated_at)을 함께 알려 주세요."
     ),
     token_verifier=ApiKeyVerifier(BASE_DIR / "clients.toml"),
@@ -209,6 +210,80 @@ async def site_stats(site: str = "", days: int = 7) -> dict:
         rows.append({"site": w["domain"], **_pack(st)})
     rows.sort(key=lambda r: r["pageviews"]["now"] or 0, reverse=True)
     return {"days": days, "sites": rows}
+
+
+# ---------------------------------------------------------------- 공부용 개발 문서
+# 호스트 cron(tools/devdocs_export.py)이 허용 목록의 .md 만, 내부 IP·비밀 값을 가린 사본으로 내보낸 폴더를 읽는다.
+# 원본 저장소는 컨테이너에 들어오지 않는다.
+DEVDOCS = Path(os.environ.get("DEVDOCS_DIR", "/data/export/devdocs"))
+
+
+def _doc_files(project: str = "") -> list[Path]:
+    base = DEVDOCS / project if project else DEVDOCS
+    if not base.is_dir():
+        raise ToolError(f"'{project}' 문서가 없습니다. 있는 프로젝트: {', '.join(p.name for p in DEVDOCS.iterdir() if p.is_dir())}")
+    return sorted(base.rglob("*.md"))
+
+
+def _title(text: str, fallback: str) -> str:
+    for line in text.splitlines():
+        if line.startswith("#"):
+            return line.lstrip("#").strip()
+    return fallback
+
+
+@mcp.tool()
+async def search_dev_docs(query: str = "", project: str = "", limit: int = 8) -> dict:
+    """내 프로젝트의 개발 문서(설계·프로토콜 분석·실측 기록·공부 가이드)에서 찾습니다. 공부용입니다.
+
+    지금 있는 프로젝트: wvp(웹 영상관제), ivms-knowledge(장비 호환·프로토콜·실측 기록).
+    검색어의 단어가 많이 나오는 문서 순으로, 문서 경로·제목과 단어가 나온 줄(줄 번호 포함)을 돌려줍니다.
+    전체 내용은 read_dev_doc(path) 로 읽으세요. query 를 비우면 그 프로젝트의 문서 목록을 돌려줍니다.
+    문서 안의 내부 IP 는 [내부IP], 비밀번호 형태의 값은 [가림] 으로 가려져 있습니다.
+
+    Args:
+        query: 찾을 단어들 (예: "DirectIP 로그인", "FEN 홀펀칭"). 띄어쓰기로 나눠 각각 찾습니다.
+        project: 프로젝트 이름으로 좁히기 (비우면 전체).
+        limit: 받을 문서 수 (1~20).
+    """
+    files = _doc_files(project.strip())
+    if not query.strip():
+        return {"count": len(files), "docs": [str(f.relative_to(DEVDOCS)) for f in files]}
+    terms = [t.lower() for t in query.split() if t.strip()]
+    hits = []
+    for f in files:
+        text = f.read_text(errors="replace")
+        low = text.lower()
+        rel = str(f.relative_to(DEVDOCS))
+        # 점수 = 본문에 나온 횟수 + 경로·제목에 나오면 가산. 단어가 하나도 없으면 제외.
+        score = sum(low.count(t) for t in terms) + 5 * sum(t in rel.lower() for t in terms)
+        if not any(t in low or t in rel.lower() for t in terms):
+            continue
+        lines = [(i, ln.strip()) for i, ln in enumerate(text.splitlines(), 1) if any(t in ln.lower() for t in terms)]
+        hits.append({"path": rel, "title": _title(text, f.name), "score": score,
+                     "matches": [{"line": i, "text": ln[:200]} for i, ln in lines[:4]]})
+    hits.sort(key=lambda h: h["score"], reverse=True)
+    return {"query": query, "count": len(hits), "results": hits[: max(1, min(limit, 20))]}
+
+
+@mcp.tool()
+async def read_dev_doc(path: str, start_line: int = 1, max_lines: int = 300) -> dict:
+    """search_dev_docs 가 돌려준 path 의 문서를 읽습니다. 길면 나눠 읽습니다(next_start_line 이 있으면 이어서 읽기).
+
+    Args:
+        path: 문서 경로 (예: "wvp/docs/architecture.md").
+        start_line: 몇째 줄부터 (1부터).
+        max_lines: 한 번에 읽을 줄 수 (1~500).
+    """
+    f = (DEVDOCS / path).resolve()
+    # 경로에 "../" 를 넣어 사본 폴더 밖을 읽으려는 것을 막는다.
+    if not f.is_relative_to(DEVDOCS.resolve()) or f.suffix != ".md" or not f.is_file():
+        raise ToolError("그런 문서가 없습니다. search_dev_docs 로 경로를 확인하세요.")
+    lines = f.read_text(errors="replace").splitlines()
+    s = max(1, start_line)
+    e = min(len(lines), s - 1 + max(1, min(max_lines, 500)))
+    return {"path": path, "total_lines": len(lines), "start_line": s, "end_line": e,
+            "next_start_line": e + 1 if e < len(lines) else None, "text": "\n".join(lines[s - 1: e])}
 
 
 # ---------------------------------------------------------------- FastAPI 틀 (mcp_v1 과 같은 구조)
