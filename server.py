@@ -1,0 +1,250 @@
+"""
+개인 사이트·서버용 MCP 서버 (mcp.kimsangpil.com). 읽기 전용 도구만 연다.
+
+  [Agent] ─Bearer 키→ [이 서버] ─→ infra-api  /status · /sites   서버 상태, 도메인 응답 코드 (1분·5분마다 수집된 값)
+                              ├→ sites.json (호스트 cron 이 10분마다 내보냄) 폴더↔컨테이너↔도메인 표
+                              └→ Umami API  /api/websites/…      방문 통계
+
+회사용 서버(mcp_v1, mcp.idisman.co.kr)와 일부러 나눴다. 키를 나눠 주는 대상이 다르고,
+서버 상태·방문 통계는 회사 자료보다 개인적인 정보라 같은 도구 목록에 섞이면 안 된다.
+이 서버는 아무것도 바꾸지 않는다(재시작·삭제 같은 도구 없음).
+
+실행(로컬):  uv run --env-file .env server.py
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import httpx
+import uvicorn
+from fastapi import FastAPI
+from mcp.server.auth.settings import AuthSettings
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
+
+from auth import ApiKeyVerifier
+
+BASE_DIR = Path(__file__).resolve().parent
+PUBLIC_URL = os.environ.get("PUBLIC_URL", "https://mcp.kimsangpil.com")
+PORT = int(os.environ.get("PORT", "8195"))
+INFRA_API_URL = os.environ.get("INFRA_API_URL", "http://infra-api:8130")
+SITES_JSON = Path(os.environ.get("SITES_JSON", "/data/export/sites.json"))
+UMAMI_URL = os.environ.get("UMAMI_URL", "http://umami:3000")
+UMAMI_USERNAME = os.environ.get("UMAMI_USERNAME", "")
+UMAMI_PASSWORD = os.environ.get("UMAMI_PASSWORD", "")
+
+mcp = MCPServer(
+    name="my-sites",
+    instructions=(
+        "김상필 개인 서버(맥 미니 한 대)와 그 위의 사이트들을 살펴보는 읽기 전용 도구입니다. "
+        "서버 전체 상태는 server_status, 도메인별 응답 이상은 site_health, "
+        "도메인·폴더·컨테이너·포트를 서로 찾을 때는 find_site, 방문 통계는 site_stats 를 쓰세요. "
+        "값은 주기적으로 수집된 것이라 결과의 수집 시각(collected_at·checked_at·generated_at)을 함께 알려 주세요."
+    ),
+    token_verifier=ApiKeyVerifier(BASE_DIR / "clients.toml"),
+    auth=AuthSettings(issuer_url=PUBLIC_URL, resource_server_url=PUBLIC_URL, validate_token_resource=False),
+)
+
+
+async def _get_json(url: str, **kwargs) -> dict | list:
+    try:
+        async with httpx.AsyncClient(timeout=20) as http:
+            r = await http.get(url, **kwargs)
+    except httpx.HTTPError as exc:
+        raise ToolError(f"내부 서비스에 연결할 수 없습니다: {exc.__class__.__name__}")
+    if r.status_code != 200:
+        raise ToolError(f"내부 서비스 오류 (HTTP {r.status_code})")
+    return r.json()
+
+
+async def _infra(path: str) -> dict:
+    # infra-api 의 ALLOWED_HOSTS 에는 컨테이너 이름(infra-api)이 없다. Host 를 localhost 로 보내면
+    # infra-api 설정을 고치지 않고 내부망에서 부를 수 있다. (밖에서는 Cloudflare Access 로 막혀 있다)
+    return await _get_json(f"{INFRA_API_URL}{path}", headers={"Host": "localhost"})
+
+
+@mcp.tool()
+async def server_status() -> dict:
+    """맥 미니 서버의 지금 상태를 봅니다. (infra-api 가 1분마다 모은 값)
+
+    메모리 여유 %, 스왑, 부하, 가동 시간, 메모리를 많이 쓰는 프로세스 상위 5개,
+    Ollama 에 올라가 있는 모델, 멈춰 있는 컨테이너, 현재 경보, 최근 24시간 guard 기록(최근 10줄)을 돌려줍니다.
+    "서버 괜찮아?", "왜 느려?", "멈춘 컨테이너 있어?" 같은 질문에 씁니다.
+    """
+    d = await _infra("/status")
+    # 설명용 긴 필드(guard_legend 등)는 빼고, 판단에 필요한 것만 넘긴다. 에이전트가 읽을 양을 줄이려는 것.
+    return {
+        "collected_at": d.get("collected_at"),
+        "age_sec": d.get("age_sec"),
+        "mem_free_pct": d.get("mem_free_pct"),
+        "swap_used_mb": d.get("swap_used_mb"),
+        "swap_total_mb": d.get("swap_total_mb"),
+        "load1": d.get("load1"),
+        "uptime_days": d.get("uptime_days"),
+        "top_procs": (d.get("top_procs") or [])[:5],
+        "ollama_models": d.get("ollama_models"),
+        "containers_total": d.get("containers_total"),
+        "containers_not_running": d.get("containers_not_running"),
+        "alerts": [{k: a.get(k) for k in ("key", "message", "since")} for a in d.get("alerts") or []],
+        "guard_events_24h": (d.get("guard_events_24h") or [])[-10:],
+    }
+
+
+@mcp.tool()
+async def site_health(only_failing: bool = True) -> dict:
+    """모든 도메인의 응답 코드를 봅니다. (infra-api 가 5분마다 nginx 를 거쳐 점검한 값)
+
+    기본은 문제 있는 도메인만 돌려줍니다(200~399·401·403 이 아닌 것). 전체를 보려면 only_failing=false.
+    "500 나는 사이트 있어?", "OO 사이트 살아 있어?" 같은 질문에 씁니다.
+    원인을 찾을 때는 find_site 로 그 도메인의 컨테이너·폴더를 확인하세요.
+
+    Args:
+        only_failing: true 면 문제 있는 도메인만, false 면 전체.
+    """
+    d = await _infra("/sites")
+    sites = d.get("sites") or []
+    return {
+        "checked_at": d.get("checked_at"),
+        "total": d.get("total"),
+        "failing": d.get("failing"),
+        "sites": [s for s in sites if not s.get("ok")] if only_failing else sites,
+    }
+
+
+@mcp.tool()
+async def find_site(keyword: str = "") -> dict:
+    """도메인·폴더·컨테이너·포트·nginx 설정 이름을 서로 찾습니다. (호스트가 10분마다 내보낸 표)
+
+    폴더명·컨테이너명·도메인이 서로 다른 옛 사이트가 많습니다(예: 2026_new_portfolio → portfolio2026_web → kimsangpilcom).
+    keyword 는 그중 아무 일부나 넣으면 됩니다(예: "todo", "8055", "funfunhae"). 비우면 전체 표.
+    status 가 running 이 아니면 멈춘 컨테이너입니다.
+
+    Args:
+        keyword: 찾을 말. 대소문자 구분 없음.
+    """
+    try:
+        d = json.loads(SITES_JSON.read_text())
+    except (OSError, ValueError):
+        raise ToolError("사이트 표 파일을 읽을 수 없습니다 (호스트 cron 내보내기 확인 필요).")
+    rows = d.get("rows", [])
+    q = keyword.strip().lower()
+    if q:
+        rows = [r for r in rows if any(q in str(v).lower() for v in r.values())]
+    return {"generated_at": d.get("generated_at"), "count": len(rows), "rows": rows}
+
+
+# ---------------------------------------------------------------- Umami
+_umami_token: str | None = None
+
+
+async def _umami(path: str, params: dict | None = None) -> dict | list:
+    """Umami API 호출. 토큰은 메모리에 들고 있다가 401 이면 한 번 다시 로그인한다."""
+    global _umami_token
+    if not (UMAMI_USERNAME and UMAMI_PASSWORD):
+        raise ToolError("Umami 계정 설정이 없습니다 (.env).")
+    for attempt in (1, 2):
+        if _umami_token is None:
+            async with httpx.AsyncClient(timeout=15) as http:
+                r = await http.post(f"{UMAMI_URL}/api/auth/login",
+                                    json={"username": UMAMI_USERNAME, "password": UMAMI_PASSWORD})
+            if r.status_code != 200:
+                raise ToolError(f"Umami 로그인 실패 (HTTP {r.status_code})")
+            _umami_token = r.json()["token"]
+        async with httpx.AsyncClient(timeout=20) as http:
+            r = await http.get(f"{UMAMI_URL}{path}", params=params,
+                               headers={"Authorization": f"Bearer {_umami_token}"})
+        if r.status_code == 401 and attempt == 1:
+            _umami_token = None  # 토큰 만료 → 다시 로그인
+            continue
+        if r.status_code != 200:
+            raise ToolError(f"Umami 오류 (HTTP {r.status_code})")
+        return r.json()
+
+
+def _period(days: int) -> dict:
+    now = int(time.time() * 1000)
+    return {"startAt": now - days * 86_400_000, "endAt": now}
+
+
+@mcp.tool()
+async def site_stats(site: str = "", days: int = 7) -> dict:
+    """사이트 방문 통계를 봅니다. (Umami)
+
+    site 를 주면 그 사이트의 페이지뷰·방문자·방문·이탈과 많이 본 페이지 10개를,
+    비우면 전체 사이트를 페이지뷰 순으로 돌려줍니다. 각 숫자 옆 prev 는 바로 앞 같은 기간 값이라
+    "지난주보다 늘었나" 를 바로 비교할 수 있습니다.
+
+    Args:
+        site: 도메인 일부 (예: "techblog", "funfunhae"). 여러 개 걸리면 후보 목록을 돌려줍니다.
+        days: 최근 며칠 (1~90).
+    """
+    days = max(1, min(days, 90))
+    sites = (await _umami("/api/websites", {"pageSize": 200})).get("data", [])
+    p = _period(days)
+
+    def _pack(st: dict) -> dict:
+        prev = st.get("comparison") or {}
+        return {k: {"now": st.get(k), "prev": prev.get(k)} for k in ("pageviews", "visitors", "visits", "bounces")}
+
+    if site.strip():
+        hit = [w for w in sites if site.strip().lower() in w["domain"].lower()]
+        if not hit:
+            raise ToolError(f"'{site}' 가 들어간 사이트가 Umami 에 없습니다.")
+        if len(hit) > 1:
+            return {"candidates": [w["domain"] for w in hit], "note": "여러 사이트가 걸렸습니다. 더 정확히 지정하세요."}
+        w = hit[0]
+        st = await _umami(f"/api/websites/{w['id']}/stats", p)
+        top = await _umami(f"/api/websites/{w['id']}/metrics", {**p, "type": "path", "limit": 10})
+        return {"site": w["domain"], "days": days, **_pack(st), "top_pages": [{"path": t["x"], "views": t["y"]} for t in top]}
+
+    rows = []
+    for w in sites:
+        st = await _umami(f"/api/websites/{w['id']}/stats", p)
+        rows.append({"site": w["domain"], **_pack(st)})
+    rows.sort(key=lambda r: r["pageviews"]["now"] or 0, reverse=True)
+    return {"days": days, "sites": rows}
+
+
+# ---------------------------------------------------------------- FastAPI 틀 (mcp_v1 과 같은 구조)
+mcp_app = mcp.streamable_http_app(
+    stateless_http=True,
+    json_response=True,
+    transport_security=TransportSecuritySettings(
+        allowed_hosts=["mcp.kimsangpil.com", "localhost:*", "127.0.0.1:*"],
+        allowed_origins=["https://mcp.kimsangpil.com", "http://localhost:*", "http://127.0.0.1:*"],
+    ),
+)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    # ⚠️ 마운트된 하위 앱의 lifespan 은 실행되지 않는다. 빠뜨리면 /mcp 가
+    # "Task group is not initialized. Make sure to use run()." 로 전부 실패한다.
+    async with mcp.session_manager.run():
+        yield
+
+
+app = FastAPI(title="my-sites MCP", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.get("/")
+async def root() -> dict:
+    """infra-api 점검이 "/" 를 찌른다. 없으면 404 로 '실패' 경보가 뜬다(mcp_v1 에서 겪음)."""
+    return {"service": "my-sites MCP", "mcp": "/mcp"}
+
+
+@app.get("/healthz")
+async def healthz() -> dict:
+    return {"ok": True}
+
+
+app.mount("/", mcp_app)
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=PORT)

@@ -1,0 +1,11 @@
+[project]
+name = "mcp-personal"
+version = "0.1.0"
+description = "Add your description here"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.165.1",
+    "httpx>=0.29.0",
+    "mcp==2.3.0",
+    "uvicorn>=0.55.0",
+]

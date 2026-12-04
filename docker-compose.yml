@@ -1,0 +1,18 @@
+services:
+  web:
+    build: .
+    container_name: mcp-personal
+    restart: unless-stopped
+    ports:
+      - "8195:8195"
+    env_file: .env
+    volumes:
+      - ./clients.toml:/app/clients.toml:ro
+      # 파일 하나가 아니라 "폴더" 를 마운트한다. cron 이 새 파일을 만들고 mv 로 바꿔치기하는데,
+      # 파일 하나만 마운트하면 컨테이너는 계속 옛 파일(옛 inode)을 본다.
+      - /Users/sangfeel/infra/export:/data/export:ro
+    networks:
+      - central-network
+networks:
+  central-network:
+    external: true

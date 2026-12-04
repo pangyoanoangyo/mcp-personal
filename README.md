@@ -1,2 +1,66 @@
-# mcp-personal
-mcp-personal
+# mcp-personal — 개인 사이트·서버용 MCP 서버
+
+`mcp.kimsangpil.com` · 컨테이너 `mcp-personal`(:8195) · nginx `infra/nginx/conf.d/mcp-personal.conf`
+
+맥 미니 서버와 그 위의 사이트들을 에이전트(claude.ai, Claude Code)에서 살펴보는 **읽기 전용** 도구.
+회사 자료용 MCP 서버(`mcp_v1`, mcp.idisman.co.kr)와 키·도메인·컨테이너를 일부러 나눴다.
+
+```
+[Agent] ─Bearer 키→ [mcp-personal] ─→ infra-api /status · /sites  (내부망, Host: localhost)
+                                  ├→ /data/export/sites.json       (호스트 cron 이 10분마다 내보냄)
+                                  └→ Umami API (http://umami:3000)
+```
+
+| 도구 | 출처 | 하는 일 |
+|---|---|---|
+| `server_status()` | infra-api `/status` (1분 주기) | 메모리·스왑·부하, 메모리 상위 프로세스, Ollama 모델, 멈춘 컨테이너, 경보, guard 기록 |
+| `site_health(only_failing=true)` | infra-api `/sites` (5분 주기) | 도메인별 응답 코드. 기본은 문제 있는 것만 |
+| `find_site(keyword)` | `infra/export/sites.json` (10분 주기) | 도메인↔폴더↔컨테이너↔포트↔conf |
+| `site_stats(site, days=7)` | Umami | 사이트별 페이지뷰·방문자(직전 같은 기간과 비교), 많이 본 페이지. site 를 비우면 전체 순위 |
+
+재시작·삭제 같은 바꾸는 도구는 없다.
+
+## 파일
+
+```
+server.py      도구 4개 + FastAPI 틀(/, /healthz, /mcp)
+auth.py        API 키 확인 (clients.toml 의 sha256 해시와 대조) — mcp_v1 에서 가져옴
+issue_key.py   키 발급·목록·삭제 (권한은 read 하나)
+try_client.py  에이전트처럼 접속해 네 도구를 한 번씩 불러 봄
+```
+
+호스트 쪽:
+- `/Users/sangfeel/infra/sites --json` 출력 추가 (기존 표 출력은 그대로)
+- crontab: `*/10 * * * *` 로 `infra/export/sites.json` 갱신 (tmp 에 쓰고 mv)
+
+## 실행·배포
+
+```bash
+cp .env.example .env                          # Umami 계정 채우기
+uv run issue_key.py add claude-ai read        # 키 발급 (원문은 한 번만 보임)
+docker compose build && docker compose up -d
+docker exec central-nginx nginx -s reload     # 컨테이너를 다시 만들면 IP 가 바뀌므로 reload 필수
+uv run try_client.py <키>                      # 네 도구 확인
+```
+
+## 배울 점
+
+**이미 있는 API 에 기댄다.** 서버 상태는 infra-api 가 1분마다 모으고 있었고, 방문 통계는 Umami 에 API 가 있었다.
+MCP 서버가 직접 `docker ps` 를 하려면 컨테이너에 Docker 소켓을 줘야 하는데, 그건 사실상 서버 전체 제어 권한이다.
+이미 모인 값을 읽기만 하니 그런 권한이 필요 없다.
+
+**컨테이너에 파일 하나를 마운트하면 교체를 못 본다.** cron 은 새 파일을 쓰고 `mv` 로 바꿔치기한다(읽는 쪽이 반쯤 쓴 파일을
+보지 않게). `mv` 는 새 파일(새 inode)로 바꾸는 것이라, 파일 하나만 바인드 마운트하면 컨테이너는 계속 옛 파일을 본다.
+그래서 `infra/export` **폴더**를 마운트했다. 확인: `docker exec mcp-personal cat /data/export/sites.json | head -c 80`
+
+**`Host` 헤더로 ALLOWED_HOSTS 를 맞춘다.** infra-api 의 ALLOWED_HOSTS 에는 컨테이너 이름이 없다. 내부망에서
+`http://infra-api:8130` 을 부르면서 `Host: localhost` 를 보내면 infra-api 를 고치지 않고 통과한다.
+
+**점검 도구가 찌르는 경로를 만들어 둔다.** infra-api 는 모든 도메인의 `/` 를 점검한다. mcp_v1 에 `/` 가 없어서
+404 '실패' 경보가 계속 떴다. 그래서 이 서버엔 처음부터 `/` 를 두었다.
+
+## 알아 둘 위험
+
+- Umami 는 **관리자 계정**으로 부른다(포트폴리오와 같은 계정). 다른 권한으로는 남의 웹사이트 통계가 안 보여서다.
+  코드는 읽기 API(GET) 만 부르지만, `.env` 가 새면 Umami 관리자 권한이 샌다. `.env` 는 600 권한, git·이미지에 넣지 않는다.
+- 키를 가진 사람은 서버 상태·프로세스 목록·사이트 통계를 본다. 키는 본인용으로만 발급한다.
