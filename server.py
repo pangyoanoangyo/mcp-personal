@@ -331,6 +331,7 @@ async def healthz() -> dict:
 
 
 oauth.register_login(app, OAUTH_PROVIDER, service="내 서버·사이트", key_hint="mine_")
+oauth.register_metadata(app, mcp)  # CIMD 지원 표시를 더한 OAuth 메타데이터(SDK 경로를 가림)
 
 app.mount("/", mcp_app)
 

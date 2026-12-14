@@ -14,21 +14,26 @@ OAuth 로그인 — ChatGPT 처럼 "OAuth 만 되는" 클라이언트를 붙이�
 SDK(mcp 2.3)의 create_auth_routes 가 /.well-known/oauth-authorization-server, /authorize, /token, /register 를
 만들어 준다. 여기서는 그 뒤에서 불리는 provider 와 /login 화면만 만든다.
 흐름 용어: DCR = 클라이언트가 스스로 등록(/register), PKCE = 인가 코드를 가로채도 못 쓰게 하는 장치(SDK 가 검사).
+CIMD = 등록 없이 client_id 자리에 "자기 소개 문서 URL" 을 주는 방식(MCP 2025-11 규격). ChatGPT 가 이걸 먼저 찾는다.
+SDK 2.3 은 서버 쪽 CIMD 가 없어서 여기서 직접 한다: 메타데이터에 지원 표시 + get_client 에서 그 문서를 읽는다.
 """
 
 from __future__ import annotations
 
 import fcntl
 import html
+import ipaddress
 import json
 import os
 import secrets
+import socket
 import time
 from pathlib import Path
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlparse
 
+import httpx
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from mcp.server.auth.provider import (
     AccessToken,
     AuthorizationCode,
@@ -52,6 +57,24 @@ REFRESH_TTL = 90 * 86400     # refresh_token 90일. 이 안에 한 번이라도 
 PENDING_TTL = 600            # 로그인 화면을 열어 두는 시간
 AUTH_CODE_TTL = 300          # 인가 코드 → 토큰 교환 시간
 MAX_TRIES = 5                # 키를 틀릴 수 있는 횟수(로그인 요청 하나당)
+CIMD_TTL = 3600              # 읽어 온 CIMD 문서를 다시 읽지 않고 쓰는 시간
+CIMD_MAX_BYTES = 16384       # CIMD 문서 크기 상한. 소개 문서는 1KB 남짓이다
+
+
+def _public_https(url: str) -> bool:
+    """CIMD 문서 주소로 받아도 되는가: https 이고, 이름이 공인 IP 로만 풀려야 한다.
+
+    남이 준 URL 을 서버가 대신 읽으러 가는 기능이라, 'https://내부주소/…' 를 주고 내부망을 두드리게 하는 공격(SSRF)을
+    막는다. 사설·루프백·링크로컬 IP 로 풀리면 거절한다.
+    """
+    u = urlparse(url)
+    if u.scheme != "https" or not u.hostname or u.username or u.password:
+        return False
+    try:
+        infos = socket.getaddrinfo(u.hostname, u.port or 443, proto=socket.IPPROTO_TCP)
+    except OSError:
+        return False
+    return all(ipaddress.ip_address(i[4][0]).is_global for i in infos)
 
 
 class _Store:
@@ -96,6 +119,7 @@ class KeyLoginOAuthProvider:
         self.public_url = public_url.rstrip("/")
         self.pending: dict[str, dict] = {}            # 로그인 요청 id → {client_id, params, expires, tries}
         self.codes: dict[str, AuthorizationCode] = {}  # 인가 코드는 5분짜리라 메모리에만 둔다
+        self.cimd_cache: dict[str, tuple[float, OAuthClientInformationFull]] = {}
 
     def _gc(self) -> None:
         now = time.time()
@@ -106,8 +130,42 @@ class KeyLoginOAuthProvider:
 
     # ---- 클라이언트 등록 (DCR). 재시작해도 ChatGPT 연결이 유지되게 파일에 둔다.
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
+        if client_id.startswith("https://"):
+            return await self._cimd_client(client_id)
         raw = self.store.rw(lambda d: d["clients"].get(client_id))
         return OAuthClientInformationFull.model_validate(raw) if raw else None
+
+    async def _cimd_client(self, url: str) -> OAuthClientInformationFull | None:
+        """CIMD: client_id 가 URL 이면 그 주소의 JSON(이름·redirect_uris)을 읽어 클라이언트 정보로 쓴다.
+
+        등록 단계가 없으니 /register 를 거치지 않는다. 문서 안의 client_id 가 주소와 같아야 한다(남의 문서 도용 방지).
+        """
+        hit = self.cimd_cache.get(url)
+        if hit and hit[0] > time.time():
+            return hit[1]
+        if not _public_https(url):
+            return None
+        try:
+            # follow_redirects=False: 다른 주소로 넘겨서 위 검사를 우회하지 못하게 한다.
+            async with httpx.AsyncClient(timeout=5, follow_redirects=False) as http:
+                async with http.stream("GET", url, headers={"Accept": "application/json"}) as r:
+                    if r.status_code != 200:
+                        return None
+                    body = b""
+                    async for chunk in r.aiter_bytes():
+                        body += chunk
+                        if len(body) > CIMD_MAX_BYTES:
+                            return None
+            doc = json.loads(body)
+            if not isinstance(doc, dict) or doc.get("client_id") != url or not doc.get("redirect_uris"):
+                return None
+            doc.setdefault("token_endpoint_auth_method", "none")  # 문서 방식은 비밀값 없는 공개 클라이언트(PKCE 로 보호)
+            doc.pop("client_secret", None)
+            client = OAuthClientInformationFull.model_validate(doc)
+        except (httpx.HTTPError, ValueError):
+            return None
+        self.cimd_cache[url] = (time.time() + CIMD_TTL, client)
+        return client
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
         info = client_info.model_dump(mode="json", exclude_none=True)
@@ -210,6 +268,28 @@ def _page(service: str, body: str, status: int = 200) -> HTMLResponse:
         f'<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
         f'<meta name="robots" content="noindex"><title>{html.escape(service)} 연결</title><style>{_CSS}</style></head>'
         f'<body><main><div class="card">{body}</div></main></body></html>', status_code=status)
+
+
+def register_metadata(app: FastAPI, mcp) -> None:
+    """/.well-known/oauth-authorization-server 를 SDK 것 대신 내보낸다: 내용은 같고 CIMD 지원 표시만 더한다.
+
+    FastAPI 경로는 MCP 앱 마운트보다 먼저 찾으므로 이 경로가 SDK 의 같은 경로를 가린다.
+    SDK 가 만드는 값을 그대로 쓰려고 build_metadata 를 다시 부른다(주소를 손으로 적으면 어긋나기 쉽다).
+    """
+    from mcp.server.auth.routes import build_metadata
+    from mcp.server.auth.settings import RevocationOptions
+
+    a = mcp.settings.auth
+    meta = build_metadata(a.issuer_url, a.service_documentation_url, a.client_registration_options,
+                          a.revocation_options or RevocationOptions())
+    meta.client_id_metadata_document_supported = True
+    # 공개 클라이언트(비밀값 없이 PKCE 만)도 받는다는 것을 밝힌다. CIMD·ChatGPT 가 이 방식이다.
+    meta.token_endpoint_auth_methods_supported = ["none", "client_secret_post", "client_secret_basic"]
+    body = meta.model_dump(mode="json", exclude_none=True)
+
+    @app.get("/.well-known/oauth-authorization-server")
+    async def oauth_metadata() -> JSONResponse:
+        return JSONResponse(body, headers={"Cache-Control": "public, max-age=3600"})
 
 
 def register_login(app: FastAPI, provider: KeyLoginOAuthProvider, service: str, key_hint: str) -> None:

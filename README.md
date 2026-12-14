@@ -67,6 +67,7 @@ ChatGPT 커넥터는 헤더에 키를 넣는 칸이 없고 OAuth 만 된다.
    (`uv run issue_key.py add chatgpt read`) — 그래야 ChatGPT 연결만 따로 끊을 수 있다.
 3. 그 뒤로 ChatGPT 가 1시간짜리 토큰을 알아서 갱신한다. 로그인에 쓴 키를 지우면 연결도 바로 끊긴다.
 
+CIMD(등록 없이 소개 문서 URL 로 붙는 방식)도 받는다.
 원리와 흐름 설명은 mcp-server_v1 README 의 "배울 점 — OAuth" 에 있다(코드가 같다).
 
 ## 배울 점
