@@ -16,6 +16,8 @@ SDK(mcp 2.3)의 create_auth_routes 가 /.well-known/oauth-authorization-server, 
 흐름 용어: DCR = 클라이언트가 스스로 등록(/register), PKCE = 인가 코드를 가로채도 못 쓰게 하는 장치(SDK 가 검사).
 CIMD = 등록 없이 client_id 자리에 "자기 소개 문서 URL" 을 주는 방식(MCP 2025-11 규격). ChatGPT 가 이걸 먼저 찾는다.
 SDK 2.3 은 서버 쪽 CIMD 가 없어서 여기서 직접 한다: 메타데이터에 지원 표시 + get_client 에서 그 문서를 읽는다.
+private_key_jwt = 클라이언트가 /token 에서 비밀번호 대신 "자기 비밀 키로 서명한 짧은 증명서(JWT)" 를 내는 방식.
+ChatGPT 가 이걸 쓴다. SDK 는 이 방식을 몰라서 401 을 냈다 → register_jwt_check 가 /token 앞에서 서명을 확인한다.
 """
 
 from __future__ import annotations
@@ -31,7 +33,9 @@ import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+import anyio
 import httpx
+import jwt
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from mcp.server.auth.provider import (
@@ -62,6 +66,7 @@ MAX_TRIES = 5                # 키를 틀릴 수 있는 횟수(로그인 요청 
 SCOPES = ["mcp"]
 CIMD_TTL = 3600              # 읽어 온 CIMD 문서를 다시 읽지 않고 쓰는 시간
 CIMD_MAX_BYTES = 16384       # CIMD 문서 크기 상한. 소개 문서는 1KB 남짓이다
+JWT_BEARER = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
 
 
 def _public_https(url: str) -> bool:
@@ -123,6 +128,9 @@ class KeyLoginOAuthProvider:
         self.pending: dict[str, dict] = {}            # 로그인 요청 id → {client_id, params, expires, tries}
         self.codes: dict[str, AuthorizationCode] = {}  # 인가 코드는 5분짜리라 메모리에만 둔다
         self.cimd_cache: dict[str, tuple[float, OAuthClientInformationFull]] = {}
+        self.cimd_jwks: dict[str, str | None] = {}      # CIMD client_id → 서명 확인용 jwks_uri (private_key_jwt 일 때만)
+        self.jwk_clients: dict[str, jwt.PyJWKClient] = {}
+        self.seen_jti: dict[str, float] = {}             # 이미 쓴 증명서 id → 만료 시각 (재사용 막기)
 
     def _gc(self) -> None:
         now = time.time()
@@ -163,12 +171,23 @@ class KeyLoginOAuthProvider:
             if not isinstance(doc, dict) or doc.get("client_id") != url or not doc.get("redirect_uris"):
                 return None
             doc["scope"] = " ".join(SCOPES)  # 문서에 범위가 없으면 SDK 가 인가 때 범위 요청을 거절한다
-            doc.setdefault("token_endpoint_auth_method", "none")  # 문서 방식은 비밀값 없는 공개 클라이언트(PKCE 로 보호)
             doc.pop("client_secret", None)
+            method = doc.get("token_endpoint_auth_method", "none")
+            jwks_uri = None
+            if method == "private_key_jwt":
+                # 서명 확인용 공개 키 주소. client_id 와 같은 호스트여야 한다(남의 키로 서명을 통과시키지 못하게).
+                jwks_uri = doc.get("jwks_uri", "")
+                if urlparse(jwks_uri).hostname != urlparse(url).hostname or not _public_https(jwks_uri):
+                    return None
+            elif method != "none":
+                return None  # 비밀값 방식은 CIMD 에서 쓸 수 없다(비밀값을 미리 나눈 적이 없으니까)
+            # SDK 의 /token 검사는 private_key_jwt 를 몰라서, SDK 에는 "none" 으로 보이고 서명 확인은 register_jwt_check 가 한다.
+            doc["token_endpoint_auth_method"] = "none"
             client = OAuthClientInformationFull.model_validate(doc)
         except (httpx.HTTPError, ValueError):
             return None
         self.cimd_cache[url] = (time.time() + CIMD_TTL, client)
+        self.cimd_jwks[url] = jwks_uri
         return client
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
@@ -274,6 +293,54 @@ def _page(service: str, body: str, status: int = 200) -> HTMLResponse:
         f'<body><main><div class="card">{body}</div></main></body></html>', status_code=status)
 
 
+def register_jwt_check(app: FastAPI, provider: KeyLoginOAuthProvider, issuer: str) -> None:
+    """POST /token 앞에서 private_key_jwt 증명서를 확인한다 (RFC 7523).
+
+    CIMD 문서가 private_key_jwt 라고 밝힌 클라이언트는 반드시 client_assertion 을 내야 하고,
+    그 JWT 는 ① 문서의 jwks_uri 공개 키로 서명이 맞고 ② iss=sub=client_id ③ aud 가 우리 /token 또는 issuer
+    ④ 만료 전 ⑤ 처음 보는 jti 여야 한다. 하나라도 틀리면 여기서 401 로 끝내고 SDK 까지 보내지 않는다.
+    """
+    token_url = issuer.rstrip("/") + "/token"
+
+    def deny(msg: str) -> JSONResponse:
+        return JSONResponse({"error": "invalid_client", "error_description": msg}, status_code=401)
+
+    @app.middleware("http")
+    async def jwt_client_auth(request: Request, call_next):
+        if request.method != "POST" or request.url.path != "/token":
+            return await call_next(request)
+        raw = await request.body()  # Starlette 가 읽은 본문을 다음 단계에도 다시 넘겨 준다
+        form = {k: v[0] for k, v in parse_qs(raw.decode("utf-8", "replace")).items()}
+        cid = form.get("client_id", "")
+        if not cid.startswith("https://"):
+            return await call_next(request)  # DCR 클라이언트는 SDK 가 검사한다
+        client = await provider.get_client(cid)  # 문서를 읽어 cimd_jwks 를 채운다
+        jwks_uri = provider.cimd_jwks.get(cid)
+        if not client or not jwks_uri:
+            return await call_next(request)  # 공개 클라이언트(none): PKCE 만으로 SDK 가 검사
+        if form.get("client_assertion_type") != JWT_BEARER or not form.get("client_assertion"):
+            return deny("client_assertion 이 필요합니다")
+        try:
+            jwk_client = provider.jwk_clients.setdefault(jwks_uri, jwt.PyJWKClient(jwks_uri, cache_keys=True, lifespan=3600))
+            # PyJWKClient 는 동기(urllib)라 스레드에서 돌린다. 공개 키는 1시간 캐시.
+            key = await anyio.to_thread.run_sync(jwk_client.get_signing_key_from_jwt, form["client_assertion"])
+            claims = jwt.decode(form["client_assertion"], key.key, algorithms=["RS256", "ES256", "PS256"],
+                                audience=[token_url, issuer.rstrip("/"), issuer.rstrip("/") + "/"],
+                                issuer=cid, options={"require": ["exp", "iss", "sub", "aud", "jti"]}, leeway=30)
+        except Exception as exc:  # 서명·만료·대상 불일치, 키 주소 실패 등은 모두 같은 거절로
+            return deny(f"client_assertion 확인 실패: {type(exc).__name__}")
+        if claims.get("sub") != cid:
+            return deny("client_assertion 의 sub 가 client_id 와 다릅니다")
+        now = time.time()
+        for j in [j for j, exp in provider.seen_jti.items() if exp < now]:
+            del provider.seen_jti[j]
+        jti = f"{cid}|{claims['jti']}"
+        if jti in provider.seen_jti:
+            return deny("이미 쓴 client_assertion 입니다")
+        provider.seen_jti[jti] = float(claims["exp"]) + 60
+        return await call_next(request)
+
+
 def register_metadata(app: FastAPI, mcp) -> None:
     """/.well-known/oauth-authorization-server 를 SDK 것 대신 내보낸다: 내용은 같고 CIMD 지원 표시만 더한다.
 
@@ -288,7 +355,8 @@ def register_metadata(app: FastAPI, mcp) -> None:
                           a.revocation_options or RevocationOptions())
     meta.client_id_metadata_document_supported = True
     # 공개 클라이언트(비밀값 없이 PKCE 만)도 받는다는 것을 밝힌다. CIMD·ChatGPT 가 이 방식이다.
-    meta.token_endpoint_auth_methods_supported = ["none", "client_secret_post", "client_secret_basic"]
+    meta.token_endpoint_auth_methods_supported = ["none", "private_key_jwt", "client_secret_post", "client_secret_basic"]
+    meta.token_endpoint_auth_signing_alg_values_supported = ["RS256", "ES256", "PS256"]
     body = meta.model_dump(mode="json", exclude_none=True)
 
     @app.get("/.well-known/oauth-authorization-server")
