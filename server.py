@@ -57,7 +57,7 @@ mcp = MCPServer(
         issuer_url=PUBLIC_URL,
         resource_server_url=PUBLIC_URL + "/mcp",  # 401 에 이 주소의 메타데이터 위치가 실려 로그인 경로를 찾게 한다
         validate_token_resource=False,
-        client_registration_options=ClientRegistrationOptions(enabled=True),
+        client_registration_options=ClientRegistrationOptions(enabled=True, valid_scopes=oauth.SCOPES, default_scopes=oauth.SCOPES),
     ),
 )
 

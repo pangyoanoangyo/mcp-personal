@@ -57,6 +57,9 @@ REFRESH_TTL = 90 * 86400     # refresh_token 90일. 이 안에 한 번이라도 
 PENDING_TTL = 600            # 로그인 화면을 열어 두는 시간
 AUTH_CODE_TTL = 300          # 인가 코드 → 토큰 교환 시간
 MAX_TRIES = 5                # 키를 틀릴 수 있는 횟수(로그인 요청 하나당)
+# 서버가 밝히는 OAuth 범위(scope). ChatGPT 는 메타데이터에 scopes_supported 가 없으면 커넥터 생성을 거절한다.
+# 실제 권한(사내용·외부용, 허용 도구)은 로그인에 쓴 키가 정하므로, 범위는 "이 MCP 를 쓴다" 하나로 충분하다.
+SCOPES = ["mcp"]
 CIMD_TTL = 3600              # 읽어 온 CIMD 문서를 다시 읽지 않고 쓰는 시간
 CIMD_MAX_BYTES = 16384       # CIMD 문서 크기 상한. 소개 문서는 1KB 남짓이다
 
@@ -159,6 +162,7 @@ class KeyLoginOAuthProvider:
             doc = json.loads(body)
             if not isinstance(doc, dict) or doc.get("client_id") != url or not doc.get("redirect_uris"):
                 return None
+            doc["scope"] = " ".join(SCOPES)  # 문서에 범위가 없으면 SDK 가 인가 때 범위 요청을 거절한다
             doc.setdefault("token_endpoint_auth_method", "none")  # 문서 방식은 비밀값 없는 공개 클라이언트(PKCE 로 보호)
             doc.pop("client_secret", None)
             client = OAuthClientInformationFull.model_validate(doc)
@@ -289,7 +293,19 @@ def register_metadata(app: FastAPI, mcp) -> None:
 
     @app.get("/.well-known/oauth-authorization-server")
     async def oauth_metadata() -> JSONResponse:
-        return JSONResponse(body, headers={"Cache-Control": "public, max-age=3600"})
+        return JSONResponse(body, headers={"Cache-Control": "public, max-age=300"})
+
+    # 보호 자원 메타데이터(401 이 가리키는 문서)에도 범위를 밝힌다. SDK 는 required_scopes 를 여기에 쓰는데,
+    # required_scopes 를 켜면 API 키(범위 없음)가 막히므로 그 대신 이 경로를 직접 내보낸다.
+    from mcp.shared.auth import ProtectedResourceMetadata
+
+    prm = ProtectedResourceMetadata(resource=a.resource_server_url, authorization_servers=[a.issuer_url],
+                                    scopes_supported=SCOPES).model_dump(mode="json", exclude_none=True)
+    prm_path = "/.well-known/oauth-protected-resource" + (urlparse(str(a.resource_server_url)).path.rstrip("/") or "")
+
+    @app.get(prm_path)
+    async def protected_resource_metadata() -> JSONResponse:
+        return JSONResponse(prm, headers={"Cache-Control": "public, max-age=300"})
 
 
 def register_login(app: FastAPI, provider: KeyLoginOAuthProvider, service: str, key_hint: str) -> None:
