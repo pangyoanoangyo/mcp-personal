@@ -39,6 +39,8 @@ CLAUDE.md 는 넣지 않는다(DB 비밀번호 등). 프로젝트를 더하려�
 ```
 server.py      도구 4개 + FastAPI 틀(/, /healthz, /mcp)
 auth.py        API 키 확인 (clients.toml 의 sha256 해시와 대조) — mcp_v1 에서 가져옴
+oauth.py       OAuth 로그인 (ChatGPT 용. /login 에서 기존 키 mine_… 를 넣음) — mcp_v1 과 같은 코드
+state/         OAuth 상태: 등록된 클라이언트, 토큰 해시 (gitignore)
 issue_key.py   키 발급·목록·삭제 (권한은 read 하나)
 try_client.py  에이전트처럼 접속해 네 도구를 한 번씩 불러 봄
 ```
@@ -56,6 +58,16 @@ docker compose build && docker compose up -d
 docker exec central-nginx nginx -s reload     # 컨테이너를 다시 만들면 IP 가 바뀌므로 reload 필수
 uv run try_client.py <키>                      # 네 도구 확인
 ```
+
+## ChatGPT 연결 (OAuth, 2026-12-14)
+
+ChatGPT 커넥터는 헤더에 키를 넣는 칸이 없고 OAuth 만 된다.
+1. ChatGPT 설정 → 앱·커넥터(개발자 모드) → 새 커넥터 → 주소 `https://mcp.kimsangpil.com/mcp`, 인증 **OAuth**
+2. 연결을 누르면 이 서버의 로그인 화면이 열린다 → 키(`mine_…`)를 한 번 넣는다. 사용처별로 따로 발급하는 게 좋다
+   (`uv run issue_key.py add chatgpt read`) — 그래야 ChatGPT 연결만 따로 끊을 수 있다.
+3. 그 뒤로 ChatGPT 가 1시간짜리 토큰을 알아서 갱신한다. 로그인에 쓴 키를 지우면 연결도 바로 끊긴다.
+
+원리와 흐름 설명은 mcp-server_v1 README 의 "배울 점 — OAuth" 에 있다(코드가 같다).
 
 ## 배울 점
 

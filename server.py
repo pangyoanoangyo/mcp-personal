@@ -23,12 +23,12 @@ from pathlib import Path
 import httpx
 import uvicorn
 from fastapi import FastAPI
-from mcp.server.auth.settings import AuthSettings
+from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 
-from auth import ApiKeyVerifier
+import oauth
 
 BASE_DIR = Path(__file__).resolve().parent
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "https://mcp.kimsangpil.com")
@@ -39,6 +39,8 @@ UMAMI_URL = os.environ.get("UMAMI_URL", "http://umami:3000")
 UMAMI_USERNAME = os.environ.get("UMAMI_USERNAME", "")
 UMAMI_PASSWORD = os.environ.get("UMAMI_PASSWORD", "")
 
+OAUTH_PROVIDER = oauth.KeyLoginOAuthProvider(BASE_DIR / "clients.toml", BASE_DIR / "state" / "oauth.json", PUBLIC_URL)
+
 mcp = MCPServer(
     name="my-sites",
     instructions=(
@@ -48,8 +50,15 @@ mcp = MCPServer(
         "내 프로젝트 개발 문서·코드(공부용)는 search_dev_docs → read_dev_doc 을 쓰세요. "
         "값은 주기적으로 수집된 것이라 결과의 수집 시각(collected_at·checked_at·generated_at)을 함께 알려 주세요."
     ),
-    token_verifier=ApiKeyVerifier(BASE_DIR / "clients.toml"),
-    auth=AuthSettings(issuer_url=PUBLIC_URL, resource_server_url=PUBLIC_URL, validate_token_resource=False),
+    # OAuth 로그인(oauth.py, mcp_v1 과 같은 코드): ChatGPT 는 "연결" → /login 에 기존 키(mine_…)를 넣는다.
+    # API 키 헤더(claude.ai·Claude Code)와 OAuth 토큰을 provider.load_access_token 한 곳에서 확인한다.
+    auth_server_provider=OAUTH_PROVIDER,
+    auth=AuthSettings(
+        issuer_url=PUBLIC_URL,
+        resource_server_url=PUBLIC_URL + "/mcp",  # 401 에 이 주소의 메타데이터 위치가 실려 로그인 경로를 찾게 한다
+        validate_token_resource=False,
+        client_registration_options=ClientRegistrationOptions(enabled=True),
+    ),
 )
 
 
@@ -320,6 +329,8 @@ async def root() -> dict:
 async def healthz() -> dict:
     return {"ok": True}
 
+
+oauth.register_login(app, OAUTH_PROVIDER, service="내 서버·사이트", key_hint="mine_")
 
 app.mount("/", mcp_app)
 
